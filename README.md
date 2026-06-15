@@ -2,6 +2,9 @@
 
 A small [pi coding agent](https://pi.dev) package that adds a slash command for piping the last assistant response into any shell command and viewing the result without leaving pi.
 
+> [!WARNING]
+> This is pure slop. I wouldn't recommend using it.
+
 ## What it adds
 
 - `/pipe <command>` — pipes the last assistant text response into `<command>` and displays it without leaving pi.
@@ -10,7 +13,21 @@ A small [pi coding agent](https://pi.dev) package that adds a slash command for 
 
 The pi overlay path is terminal-agnostic and works in kitty, Ghostty, tmux, zellij, WezTerm, iTerm2, and ordinary terminal emulators because it uses pi's own TUI overlay API.
 
-## Install/use locally
+## Install
+
+Install directly from GitHub:
+
+```bash
+pi install https://github.com/BrettBedarf/pi-pipe
+```
+
+For project-local installation:
+
+```bash
+pi install -l https://github.com/BrettBedarf/pi-pipe
+```
+
+### Install/use locally (for development)
 
 From this repository:
 
