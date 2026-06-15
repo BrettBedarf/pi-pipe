@@ -19,6 +19,7 @@ const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_OVERLAY_LINES = 24;
 
 type DisplayMode = "overlay" | "native" | "auto";
+type ExecutionMode = "capture" | "tty";
 
 type AssistantEntry = {
 	type: string;
@@ -36,6 +37,8 @@ type TextBlock = {
 type PipeOptions = {
 	command: string;
 	display: DisplayMode;
+	execution: ExecutionMode;
+	hold: boolean;
 	timeoutMs: number;
 	maxOutputBytes: number;
 };
@@ -63,7 +66,7 @@ const isDisplayMode = (value: string): value is DisplayMode =>
 
 const defaultDisplayMode = (): DisplayMode => {
 	const value = process.env.PI_PIPE_DISPLAY;
-	return value && isDisplayMode(value) ? value : "overlay";
+	return value && isDisplayMode(value) ? value : "auto";
 };
 
 const splitLeadingToken = (
@@ -76,7 +79,10 @@ const splitLeadingToken = (
 	};
 };
 
-type ParseState = Pick<PipeOptions, "display" | "timeoutMs" | "maxOutputBytes">;
+type ParseState = Pick<
+	PipeOptions,
+	"display" | "execution" | "hold" | "timeoutMs" | "maxOutputBytes"
+>;
 
 const fixedDisplayOptions: Record<string, DisplayMode> = {
 	"--overlay": "overlay",
@@ -88,6 +94,17 @@ const applyPipeOption = (token: string, state: ParseState): boolean => {
 	const fixedDisplay = fixedDisplayOptions[token];
 	if (fixedDisplay) {
 		state.display = fixedDisplay;
+		return true;
+	}
+
+	if (token === "--tty" || token === "--interactive") {
+		state.execution = "tty";
+		if (state.display === "overlay") state.display = "auto";
+		return true;
+	}
+
+	if (token === "--hold") {
+		state.hold = true;
 		return true;
 	}
 
@@ -124,6 +141,8 @@ const parsePipeArgs = (
 	let rest = args.trim();
 	const state: ParseState = {
 		display: fallbackDisplay,
+		execution: "capture",
+		hold: false,
 		timeoutMs: parsePositiveInt(
 			process.env.PI_PIPE_TIMEOUT_MS,
 			DEFAULT_TIMEOUT_MS,
@@ -239,6 +258,28 @@ const runCommandWithInput = async (
 		child.stdin.end(input);
 	});
 
+const runKittenOverlayCommand = async (
+	command: string,
+	input: string,
+	cwd: string,
+	timeoutMs: number,
+	launchOptions: { hold: boolean },
+): Promise<CommandResult> => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-pipe-"));
+	const inputPath = join(dir, "input.md");
+	await writeFile(inputPath, input, "utf8");
+
+	const script = `cat ${shellQuote(inputPath)} | ${command}`;
+	const holdArg = launchOptions.hold ? " --hold" : "";
+	return runCommandWithInput(
+		`kitten @ launch --type=overlay --cwd=current${holdArg} sh -c ${shellQuote(script)}`,
+		"",
+		cwd,
+		timeoutMs,
+		DEFAULT_MAX_OUTPUT_BYTES,
+	);
+};
+
 const shellQuote = (value: string): string =>
 	`'${value.replaceAll("'", `'"'"'`)}'`;
 
@@ -249,11 +290,26 @@ const titleFor = (command: string, result: CommandResult): string => {
 	return `pi-pipe exit ${result.code ?? "?"}: ${command}`;
 };
 
+const shouldShowHeader = (result: CommandResult): boolean =>
+	process.env.PI_PIPE_SHOW_HEADER === "1" ||
+	result.code !== 0 ||
+	Boolean(result.signal) ||
+	result.timedOut ||
+	result.truncated;
+
 const formatOutput = (
 	command: string,
 	input: string,
 	result: CommandResult,
 ): string => {
+	const stdout = result.stdout.replace(/\s+$/, "");
+	const stderr = result.stderr.replace(/\s+$/, "");
+
+	if (!shouldShowHeader(result)) {
+		if (stdout.length > 0 && stderr.length > 0) return `${stdout}\n\n${stderr}`;
+		return stdout || stderr || "(no output)";
+	}
+
 	const sections = [
 		`$ ${command}`,
 		`input: ${input.length.toLocaleString()} chars`,
@@ -268,15 +324,10 @@ const formatOutput = (
 	if (result.signal) sections.push(`signal: ${result.signal}`);
 	else sections.push(`exit code: ${result.code ?? "unknown"}`);
 
-	if (result.stdout.trim().length > 0) {
-		sections.push("", "stdout:", result.stdout.replace(/\s+$/, ""));
-	}
-	if (result.stderr.trim().length > 0) {
-		sections.push("", "stderr:", result.stderr.replace(/\s+$/, ""));
-	}
-	if (result.stdout.trim().length === 0 && result.stderr.trim().length === 0) {
+	if (stdout.length > 0) sections.push("", "stdout:", stdout);
+	if (stderr.length > 0) sections.push("", "stderr:", stderr);
+	if (stdout.length === 0 && stderr.length === 0)
 		sections.push("", "(no output)");
-	}
 
 	return sections.join("\n");
 };
@@ -295,22 +346,57 @@ const nativePagerScript = (filePath: string): string => {
 	].join("\n");
 };
 
-const tryShowNativePopup = async (
-	pi: ExtensionAPI,
-	title: string,
-	body: string,
-): Promise<string | undefined> => {
-	const dir = await mkdtemp(join(tmpdir(), "pi-pipe-"));
-	const outputPath = join(dir, "output.txt");
-	await writeFile(outputPath, body, "utf8");
+type PopupAttempt = {
+	name: string;
+	command: string;
+	args: string[];
+};
 
-	const script = nativePagerScript(outputPath);
-	const timeout = 60 * 60 * 1000;
+type PopupResult = {
+	outputPath: string;
+	shown: boolean;
+	attempts: string[];
+};
+
+const buildCustomPopupAttempt = (
+	outputPath: string,
+	title: string,
+): PopupAttempt | undefined => {
+	const template = process.env.PI_PIPE_POPUP_CMD;
+	if (!template) return undefined;
+
+	const command = template
+		.replaceAll("{file}", shellQuote(outputPath))
+		.replaceAll("{title}", shellQuote(title));
+	return { name: "custom", command: "sh", args: ["-lc", command] };
+};
+
+const buildCustomCommandPopupAttempt = (
+	script: string,
+	title: string,
+): PopupAttempt | undefined => {
+	const template = process.env.PI_PIPE_POPUP_CMD;
+	if (!template?.includes("{command}")) return undefined;
+
+	const command = template
+		.replaceAll("{command}", shellQuote(script))
+		.replaceAll("{title}", shellQuote(title));
+	return { name: "custom", command: "sh", args: ["-lc", command] };
+};
+
+const nativePopupAttempts = (
+	script: string,
+	title: string,
+	custom: PopupAttempt | undefined,
+): PopupAttempt[] => {
+	const attempts: PopupAttempt[] = [];
+	if (custom) attempts.push(custom);
 
 	if (process.env.TMUX) {
-		const result = await pi.exec(
-			"tmux",
-			[
+		attempts.push({
+			name: "tmux",
+			command: "tmux",
+			args: [
 				"display-popup",
 				"-E",
 				"-w",
@@ -323,15 +409,14 @@ const tryShowNativePopup = async (
 				"-lc",
 				script,
 			],
-			{ timeout },
-		);
-		if (result.code === 0) return outputPath;
+		});
 	}
 
 	if (process.env.ZELLIJ) {
-		const result = await pi.exec(
-			"zellij",
-			[
+		attempts.push({
+			name: "zellij",
+			command: "zellij",
+			args: [
 				"run",
 				"--floating",
 				"--close-on-exit",
@@ -342,21 +427,120 @@ const tryShowNativePopup = async (
 				"-lc",
 				script,
 			],
-			{ timeout },
-		);
-		if (result.code === 0) return outputPath;
+		});
 	}
 
 	if (process.env.KITTY_WINDOW_ID) {
-		const result = await pi.exec(
-			"kitty",
-			["@", "launch", "--type=overlay", "--title", title, "sh", "-lc", script],
-			{ timeout },
-		);
-		if (result.code === 0) return outputPath;
+		const kittyArgs = [
+			"@",
+			"launch",
+			"--type=overlay",
+			"--cwd=current",
+			"--title",
+			title,
+			"sh",
+			"-lc",
+			script,
+		];
+		attempts.push({
+			name: "kitten",
+			command: "kitten",
+			args: kittyArgs,
+		});
+		attempts.push({
+			name: "kitty",
+			command: "kitty",
+			args: kittyArgs,
+		});
 	}
 
-	return undefined;
+	return attempts;
+};
+
+const popupAttempts = (outputPath: string, title: string): PopupAttempt[] =>
+	nativePopupAttempts(
+		nativePagerScript(outputPath),
+		title,
+		buildCustomPopupAttempt(outputPath, title),
+	);
+
+const commandPopupAttempts = (script: string, title: string): PopupAttempt[] =>
+	nativePopupAttempts(
+		script,
+		title,
+		buildCustomCommandPopupAttempt(script, title),
+	);
+
+const summarizePopupFailure = (
+	attempt: PopupAttempt,
+	code: number | undefined,
+	stderr: string,
+): string => {
+	const details = stderr.trim() ? `: ${stderr.trim().split("\n")[0]}` : "";
+	return `${attempt.name} exited ${code ?? "?"}${details}`;
+};
+
+const tryShowNativePopup = async (
+	pi: ExtensionAPI,
+	title: string,
+	body: string,
+): Promise<PopupResult> => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-pipe-"));
+	const outputPath = join(dir, "output.txt");
+	await writeFile(outputPath, body, "utf8");
+
+	const safeTitle = truncateToWidth(title.replace(/[\r\n]/g, " "), 80, "…");
+	const failures: string[] = [];
+	const timeout = 60 * 60 * 1000;
+
+	for (const attempt of popupAttempts(outputPath, safeTitle)) {
+		const result = await pi.exec(attempt.command, attempt.args, { timeout });
+		if (result.code === 0)
+			return { outputPath, shown: true, attempts: failures };
+		failures.push(summarizePopupFailure(attempt, result.code, result.stderr));
+	}
+
+	return { outputPath, shown: false, attempts: failures };
+};
+
+const commandWithInputFile = (command: string, inputPath: string): string => {
+	const quotedInput = shellQuote(inputPath);
+	if (command.includes("{input}") || command.includes("{file}")) {
+		return command
+			.replaceAll("{input}", quotedInput)
+			.replaceAll("{file}", quotedInput);
+	}
+
+	return `${command} < ${quotedInput}`;
+};
+
+const tryRunNativeCommand = async (
+	pi: ExtensionAPI,
+	title: string,
+	command: string,
+	input: string,
+	cwd: string,
+): Promise<PopupResult> => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-pipe-"));
+	const inputPath = join(dir, "input.md");
+	await writeFile(inputPath, input, "utf8");
+
+	const script = [
+		`cd ${shellQuote(cwd)} || exit`,
+		commandWithInputFile(command, inputPath),
+	].join("\n");
+	const safeTitle = truncateToWidth(title.replace(/[\r\n]/g, " "), 80, "…");
+	const failures: string[] = [];
+	const timeout = 60 * 60 * 1000;
+
+	for (const attempt of commandPopupAttempts(script, safeTitle)) {
+		const result = await pi.exec(attempt.command, attempt.args, { timeout });
+		if (result.code === 0)
+			return { outputPath: inputPath, shown: true, attempts: failures };
+		failures.push(summarizePopupFailure(attempt, result.code, result.stderr));
+	}
+
+	return { outputPath: inputPath, shown: false, attempts: failures };
 };
 
 class OutputOverlay {
@@ -489,8 +673,17 @@ const showOverlay = async (
 	}
 
 	await ctx.ui.custom<void>(
-		(_tui, theme, _keybindings, done) =>
-			new OutputOverlay(theme, title, body, done),
+		(tui, theme, _keybindings, done) => {
+			const overlay = new OutputOverlay(theme, title, body, done);
+			return {
+				render: (width: number) => overlay.render(width),
+				invalidate: () => overlay.invalidate(),
+				handleInput: (data: string) => {
+					overlay.handleInput(data);
+					tui.requestRender();
+				},
+			};
+		},
 		{
 			overlay: true,
 			overlayOptions: {
@@ -504,6 +697,138 @@ const showOverlay = async (
 	);
 };
 
+const usageText = (): string =>
+	[
+		"Usage:",
+		"  /pipe <command>",
+		"  /pipe --overlay <command>",
+		"  /pipe --hold <command>",
+		"  /pipe --tty nvim {input}",
+		"",
+		"The last assistant text response is written to the command's stdin.",
+		"In kitty, /pipe opens a kitten overlay by default. Use --overlay for pi's internal overlay.",
+		"Use --tty for interactive terminal apps. {input} expands to a temp file containing the assistant text.",
+		"Use `--` before commands that start with a dash.",
+	].join("\n");
+
+const handleTtyPipe = async (
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	options: PipeOptions,
+	input: string,
+): Promise<void> => {
+	const title = `pi-pipe TUI: ${options.command}`;
+	const popup = await tryRunNativeCommand(
+		pi,
+		title,
+		options.command,
+		input,
+		ctx.cwd,
+	);
+	if (popup.shown) {
+		if (ctx.hasUI)
+			ctx.ui.notify(`pi-pipe TUI input: ${popup.outputPath}`, "info");
+		return;
+	}
+
+	const body = [
+		"Interactive TUI commands need a native terminal popup.",
+		`Input was written to: ${popup.outputPath}`,
+		"",
+		"Try one of:",
+		"- run inside tmux, zellij, or kitty",
+		"- set PI_PIPE_POPUP_CMD with a {command} placeholder",
+		"",
+		"Example:",
+		"  /pipe --tty nvim {input}",
+	];
+	if (popup.attempts.length > 0) {
+		body.push(
+			"",
+			"native popup attempts:",
+			...popup.attempts.map((attempt) => `- ${attempt}`),
+		);
+	}
+	await showOverlay(ctx, "pi-pipe TUI unavailable", body.join("\n"));
+};
+
+const shouldLaunchKittenDirectly = (options: PipeOptions): boolean =>
+	Boolean(process.env.KITTY_WINDOW_ID) &&
+	(options.display === "native" || options.display === "auto");
+
+const handleKittenPipe = async (
+	ctx: ExtensionCommandContext,
+	options: PipeOptions,
+	input: string,
+): Promise<boolean> => {
+	if (!shouldLaunchKittenDirectly(options)) return false;
+	if (ctx.hasUI) ctx.ui.notify(`Opening overlay: ${options.command}`, "info");
+
+	const result = await runKittenOverlayCommand(
+		options.command,
+		input,
+		ctx.cwd,
+		options.timeoutMs,
+		{ hold: options.hold },
+	);
+	if (result.code === 0 && !result.signal && !result.timedOut) return true;
+
+	const holdArg = options.hold ? " --hold" : "";
+	const body = formatOutput(
+		`kitten @ launch --type=overlay --cwd=current${holdArg} sh -c 'cat <temp-input> | ${options.command}'`,
+		input,
+		result,
+	);
+	await showOverlay(ctx, "kitty overlay failed", body);
+	return true;
+};
+
+const handleCapturedPipe = async (
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	options: PipeOptions,
+	input: string,
+): Promise<void> => {
+	if (await handleKittenPipe(ctx, options, input)) return;
+
+	if (ctx.hasUI) ctx.ui.notify(`Running: ${options.command}`, "info");
+	const result = await runCommandWithInput(
+		options.command,
+		input,
+		ctx.cwd,
+		options.timeoutMs,
+		options.maxOutputBytes,
+	);
+	let body = formatOutput(options.command, input, result);
+	const title = titleFor(options.command, result);
+
+	if (options.display === "native" || options.display === "auto") {
+		const popup = await tryShowNativePopup(pi, title, body);
+		if (popup.shown) {
+			if (ctx.hasUI)
+				ctx.ui.notify(`pi-pipe output: ${popup.outputPath}`, "info");
+			return;
+		}
+
+		if (options.display === "native" && ctx.hasUI) {
+			ctx.ui.notify(
+				"No native popup was available; showing pi overlay instead",
+				"warning",
+			);
+		}
+
+		if (popup.attempts.length > 0) {
+			body += [
+				"",
+				"native popup attempts:",
+				...popup.attempts.map((attempt) => `- ${attempt}`),
+			].join("\n");
+		}
+	}
+
+	await showOverlay(ctx, title, body);
+};
+
 const handlePipe = async (
 	pi: ExtensionAPI,
 	args: string,
@@ -514,16 +839,7 @@ const handlePipe = async (
 
 	const options = parsePipeArgs(args, fallbackDisplay);
 	if (!options.command) {
-		const usage = [
-			"Usage:",
-			"  /pipe <command>",
-			"  /pipe-popup <command>",
-			"  /pipe --native <command>",
-			"",
-			"The last assistant text response is written to the command's stdin.",
-			"Use `--` before commands that start with a dash.",
-		].join("\n");
-		await showOverlay(ctx, "pi-pipe usage", usage);
+		await showOverlay(ctx, "pi-pipe usage", usageText());
 		return;
 	}
 
@@ -534,33 +850,12 @@ const handlePipe = async (
 		return;
 	}
 
-	if (ctx.hasUI) ctx.ui.notify(`Running: ${options.command}`, "info");
-	const result = await runCommandWithInput(
-		options.command,
-		input,
-		ctx.cwd,
-		options.timeoutMs,
-		options.maxOutputBytes,
-	);
-	const body = formatOutput(options.command, input, result);
-	const title = titleFor(options.command, result);
+	if (await handleKittenPipe(ctx, options, input)) return;
 
-	if (options.display === "native" || options.display === "auto") {
-		const outputPath = await tryShowNativePopup(pi, title, body);
-		if (outputPath) {
-			if (ctx.hasUI) ctx.ui.notify(`pi-pipe output: ${outputPath}`, "info");
-			return;
-		}
+	if (options.execution === "tty")
+		return handleTtyPipe(pi, ctx, options, input);
 
-		if (options.display === "native" && ctx.hasUI) {
-			ctx.ui.notify(
-				"No native popup was available; showing pi overlay instead",
-				"warning",
-			);
-		}
-	}
-
-	await showOverlay(ctx, title, body);
+	return handleCapturedPipe(pi, ctx, options, input);
 };
 
 export default function (pi: ExtensionAPI) {
@@ -569,11 +864,5 @@ export default function (pi: ExtensionAPI) {
 			"Pipe the last assistant response into a shell command and show output in an overlay",
 		handler: async (args, ctx) =>
 			handlePipe(pi, args, ctx, defaultDisplayMode()),
-	});
-
-	pi.registerCommand("pipe-popup", {
-		description:
-			"Pipe the last assistant response into a shell command and prefer a native terminal popup",
-		handler: async (args, ctx) => handlePipe(pi, args, ctx, "auto"),
 	});
 }

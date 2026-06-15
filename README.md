@@ -1,11 +1,12 @@
 # pi-pipe
 
-A small [pi coding agent](https://pi.dev) package that adds slash commands for piping the last assistant response into any shell command and viewing the result without leaving pi.
+A small [pi coding agent](https://pi.dev) package that adds a slash command for piping the last assistant response into any shell command and viewing the result without leaving pi.
 
 ## What it adds
 
-- `/pipe <command>` — runs `<command>` with the last assistant text response on `stdin`, then displays stdout/stderr in a pi overlay.
-- `/pipe-popup <command>` — same input behavior, but first tries a native terminal popup for tmux, zellij, or kitty; if none is available it falls back to the pi overlay.
+- `/pipe <command>` — pipes the last assistant text response into `<command>` and displays it without leaving pi.
+- In kitty, `/pipe` opens `kitten @ launch --type=overlay --cwd=current sh -c 'cat <temp-input> | <command>'` by default.
+- Use `/pipe --overlay <command>` to force pi's internal overlay, or `/pipe --hold <command>` to pass `--hold` to kitty.
 
 The pi overlay path is terminal-agnostic and works in kitty, Ghostty, tmux, zellij, WezTerm, iTerm2, and ordinary terminal emulators because it uses pi's own TUI overlay API.
 
@@ -52,7 +53,19 @@ Extract fenced TypeScript blocks:
 Prefer a native terminal popup when supported:
 
 ```text
-/pipe-popup glow -
+/pipe glow -
+```
+
+In kitty, the response is written to a temp file and launched through a shell like:
+
+```bash
+kitten @ launch --type=overlay --cwd=current sh -c 'cat /tmp/pi-pipe-*/input.md | glow -'
+```
+
+Open the last response in an interactive TUI:
+
+```text
+/pipe nvim -
 ```
 
 Commands that begin with a dash need `--` before the command:
@@ -70,27 +83,40 @@ Leading options are parsed before the shell command:
 /pipe --auto <command>
 /pipe --overlay <command>
 /pipe --display=native <command>
+/pipe --tty <command>
+/pipe --interactive <command>
+/pipe --hold <command>
 /pipe --timeout=30000 <command>
 /pipe --max-output-bytes=2097152 <command>
 ```
 
 Environment defaults:
 
-- `PI_PIPE_DISPLAY=overlay|native|auto` (default: `overlay` for `/pipe`, `auto` for `/pipe-popup`)
+- `PI_PIPE_DISPLAY=overlay|native|auto` (default: `auto`)
 - `PI_PIPE_TIMEOUT_MS=120000`
 - `PI_PIPE_MAX_OUTPUT_BYTES=1048576`
 - `PI_PIPE_OVERLAY_LINES=24`
+- `PI_PIPE_SHOW_HEADER=1` always include command/input/exit metadata. By default that metadata is shown only for failures, timeouts, signals, or truncation.
+- `PI_PIPE_POPUP_CMD` custom native popup launcher with `{file}` and `{title}` placeholders for output popups, or a `{command}` placeholder for `--tty`
 
 ## Native popup support
 
-`/pipe-popup` currently tries, in order:
+`/pipe` currently tries, in order:
 
-1. `tmux display-popup` when `$TMUX` is set
-2. `zellij run --floating` when `$ZELLIJ` is set
-3. `kitty @ launch --type=overlay` when `$KITTY_WINDOW_ID` is set
-4. pi's internal overlay fallback
+1. `PI_PIPE_POPUP_CMD` when set
+2. `tmux display-popup` when `$TMUX` is set
+3. `zellij run --floating` when `$ZELLIJ` is set
+4. `kitten @ launch --type=overlay --cwd=current sh -c 'cat <temp-input> | <command>'` when `$KITTY_WINDOW_ID` is set (`--hold` is only added when passed to `/pipe`)
+5. pi's internal overlay fallback
 
-Ghostty does not currently expose a universal external popup command, so Ghostty uses the pi overlay fallback.
+`PI_PIPE_POPUP_CMD` is useful for setups that need a custom launcher. The command is run through `sh -lc`; `{file}`, `{command}`, and `{title}` placeholders are shell-quoted automatically. Examples:
+
+```bash
+export PI_PIPE_POPUP_CMD='tmux display-popup -E -w 90% -h 80% -T {title} "less -R {file}"'
+export PI_PIPE_POPUP_CMD='tmux display-popup -E -w 90% -h 80% -T {title} {command}'
+```
+
+Ghostty does not currently expose a universal external popup command, so Ghostty uses the pi overlay fallback unless you provide `PI_PIPE_POPUP_CMD`.
 
 ## Security note
 
